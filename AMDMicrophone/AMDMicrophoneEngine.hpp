@@ -21,13 +21,9 @@
 #define FRAME_SIZE   (NUM_CHANNELS * SAMPLE_WIDTH / 8)
 #define PERIOD_FRAMES (PERIOD_SIZE / FRAME_SIZE)
 #define NUM_FRAMES   (BUFFER_SIZE / FRAME_SIZE)
-#define MAX_VOLUME   100
+#define MAX_VOLUME          100
 #define INPUT_SOFTWARE_GAIN 3.0f
-#define INPUT_EXPANDER_THRESHOLD 0.018f
-#define INPUT_EXPANDER_FLOOR 0.18f
-#define INPUT_EXPANDER_ATTACK 0.05f
-#define INPUT_EXPANDER_RELEASE 0.001f
-#define STARTUP_FADE_FRAMES (SAMPLE_RATE / 2)
+#define STARTUP_FADE_FRAMES (SAMPLE_RATE / 20)
 
 class AMDMicrophoneDevice;
 
@@ -37,8 +33,15 @@ class AMDMicrophoneEngine : public IOAudioEngine {
     AMDMicrophoneDevice* audioDevice;
     UInt32 volume = MAX_VOLUME;
     UInt32 startupFadeFrame = STARTUP_FADE_FRAMES;
-    float expanderEnvelope = 0.0f;
-    float expanderGain = 1.0f;
+    UInt32 chunkStartupFadeFrame = STARTUP_FADE_FRAMES;
+    float dcPrevInput = 0.0f;
+    float dcPrevOutput = 0.0f;
+    bool dcFilterInitialized = false;
+    float dcChunkPrevInput = 0.0f;
+    float dcChunkPrevOutput = 0.0f;
+    bool dcChunkFilterInitialized = false;
+    UInt32 lastConvertStartFrame = UINT32_MAX;
+    UInt32 lastConvertEndFrame = UINT32_MAX;
 
     bool createControls();
     IOAudioStream* createNewAudioStream(

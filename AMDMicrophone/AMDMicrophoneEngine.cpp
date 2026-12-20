@@ -15,6 +15,7 @@
 #include <IOKit/audio/IOAudioDevice.h>
 #include <IOKit/audio/IOAudioLevelControl.h>
 #include <IOKit/audio/IOAudioToggleControl.h>
+#include <kern/clock.h>
 
 #define super IOAudioEngine
 
@@ -130,7 +131,8 @@ bool AMDMicrophoneEngine::initHardware(IOService* provider)
     initialSampleRate.fraction = 0;
     setSampleRate(&initialSampleRate);
     setNumSampleFramesPerBuffer(NUM_FRAMES);
-    setInputSampleOffset(2 * PERIOD_FRAMES);
+    setInputSampleOffset(PERIOD_FRAMES);
+    setClockIsStable(false);
 
     if (!createControls())
         goto Done;
@@ -163,92 +165,86 @@ IOReturn AMDMicrophoneEngine::convertInputSamples(
     IOAudioStream* audioStream
 )
 {
-    float* floatDestBuf;
-    SInt32* inputBuf32;
-    UInt32 firstSample = firstSampleFrame * streamFormat->fNumChannels;
+    float* floatDestBuf = (float*)destBuf;
+    const SInt32* inputBuf32 = &(((const SInt32*)sampleBuf)[firstSampleFrame * streamFormat->fNumChannels]);
 
     /*
-     * DC blocker state.
-     *
-     * y[n] = x[n] - x[n-1] + R*y[n-1]
-     *
-     * R = 0.9993 gives a low cutoff of approximately 5 Hz
-     * at 48 kHz, reducing DC offset while preserving speech.
-     *
-     * State persists between conversion calls so the filter
-     * does not restart at every audio buffer boundary.
+     * DC blocker: y[n] = x[n] - x[n-1] + R * y[n-1]
+     * R = 0.9993 gives a ~5 Hz high-pass cutoff at 48 kHz, removing
+     * DC offset on Renoir/Barcelo-R PDM mics while preserving speech.
      */
-    static float previousInput = 0.0f;
-    static float previousOutput = 0.0f;
-    static bool filterInitialized = false;
-
     const float dcBlockerR = 0.9993f;
+    const float int32Scale = 1.0f / 2147483648.0f;
+    const float gain = ((float)volume / MAX_VOLUME) * INPUT_SOFTWARE_GAIN;
 
-    floatDestBuf = (float*)destBuf;
-    inputBuf32 = &(((SInt32*)sampleBuf)[firstSample]);
+    const bool isDuplicateRead = (lastConvertStartFrame != UINT32_MAX)
+        && (firstSampleFrame == lastConvertStartFrame);
+    const bool isContiguous = (lastConvertEndFrame == UINT32_MAX)
+        || (firstSampleFrame == lastConvertEndFrame);
 
-    while (numSampleFrames-- > 0) {
+    float prevInput;
+    float prevOutput;
+    bool initialized;
+    UInt32 fadeFrame;
+
+    if (isDuplicateRead) {
+        prevInput = dcChunkPrevInput;
+        prevOutput = dcChunkPrevOutput;
+        initialized = dcChunkFilterInitialized;
+        fadeFrame = chunkStartupFadeFrame;
+    } else if (isContiguous) {
+        prevInput = dcPrevInput;
+        prevOutput = dcPrevOutput;
+        initialized = dcFilterInitialized;
+        fadeFrame = startupFadeFrame;
+
+        dcChunkPrevInput = prevInput;
+        dcChunkPrevOutput = prevOutput;
+        dcChunkFilterInitialized = initialized;
+        chunkStartupFadeFrame = fadeFrame;
+    } else {
+        prevInput = 0.0f;
+        prevOutput = 0.0f;
+        initialized = false;
+        fadeFrame = startupFadeFrame;
+
+        dcChunkPrevInput = 0.0f;
+        dcChunkPrevOutput = 0.0f;
+        dcChunkFilterInitialized = false;
+        chunkStartupFadeFrame = fadeFrame;
+    }
+
+    UInt32 framesRemaining = numSampleFrames;
+    while (framesRemaining-- > 0) {
         float sample;
-        float level;
-        float targetGain;
 
         if (streamFormat->fNumChannels == 2) {
-            float left = (float)inputBuf32[0] / INT32_MAX;
-            float right = (float)inputBuf32[1] / INT32_MAX;
+            float left = (float)inputBuf32[0] * int32Scale;
+            float right = (float)inputBuf32[1] * int32Scale;
 
             sample = (left + right) * 0.5f;
             inputBuf32 += 2;
         } else {
-            sample = (float)*inputBuf32++ / INT32_MAX;
+            sample = (float)*inputBuf32++ * int32Scale;
         }
 
-        /*
-         * Remove the DC component before gain and expansion.
-         * Initialize from the first sample to avoid a startup
-         * transient caused by an unknown initial baseline.
-         */
-        if (!filterInitialized) {
-            previousInput = sample;
-            previousOutput = 0.0f;
-            filterInitialized = true;
+        if (!initialized) {
+            prevInput = sample;
+            prevOutput = 0.0f;
+            initialized = true;
             sample = 0.0f;
         } else {
-            float filteredSample =
-                sample - previousInput + dcBlockerR * previousOutput;
-
-            previousInput = sample;
-            previousOutput = filteredSample;
+            float filteredSample = sample - prevInput + dcBlockerR * prevOutput;
+            prevInput = sample;
+            prevOutput = filteredSample;
             sample = filteredSample;
         }
 
-        sample *= (float)volume / MAX_VOLUME;
+        sample *= gain;
 
-        level = sample >= 0.0f ? sample : -sample;
-        expanderEnvelope =
-            expanderEnvelope * 0.990f + level * 0.010f;
-
-        if (expanderEnvelope >= INPUT_EXPANDER_THRESHOLD) {
-            targetGain = 1.0f;
-        } else {
-            targetGain = INPUT_EXPANDER_FLOOR
-                + (1.0f - INPUT_EXPANDER_FLOOR)
-                    * expanderEnvelope / INPUT_EXPANDER_THRESHOLD;
-        }
-
-        if (targetGain > expanderGain) {
-            expanderGain +=
-                (targetGain - expanderGain) * INPUT_EXPANDER_ATTACK;
-        } else {
-            expanderGain +=
-                (targetGain - expanderGain) * INPUT_EXPANDER_RELEASE;
-        }
-
-        sample *= expanderGain;
-        sample *= INPUT_SOFTWARE_GAIN;
-
-        if (startupFadeFrame < STARTUP_FADE_FRAMES) {
-            sample *= (float)startupFadeFrame / STARTUP_FADE_FRAMES;
-            startupFadeFrame++;
+        if (fadeFrame < STARTUP_FADE_FRAMES) {
+            sample *= (float)fadeFrame / STARTUP_FADE_FRAMES;
+            fadeFrame++;
         }
 
         if (sample > 1.0f)
@@ -256,11 +252,18 @@ IOReturn AMDMicrophoneEngine::convertInputSamples(
         else if (sample < -1.0f)
             sample = -1.0f;
 
-        for (UInt32 channel = 0;
-             channel < streamFormat->fNumChannels;
-             channel++) {
+        for (UInt32 channel = 0; channel < streamFormat->fNumChannels; channel++) {
             *floatDestBuf++ = sample;
         }
+    }
+
+    if (!isDuplicateRead) {
+        dcPrevInput = prevInput;
+        dcPrevOutput = prevOutput;
+        dcFilterInitialized = initialized;
+        startupFadeFrame = fadeFrame;
+        lastConvertStartFrame = firstSampleFrame;
+        lastConvertEndFrame = (firstSampleFrame + numSampleFrames) % NUM_FRAMES;
     }
 
     return kIOReturnSuccess;
@@ -274,10 +277,16 @@ UInt32 AMDMicrophoneEngine::getCurrentSampleFrame()
 
 IOReturn AMDMicrophoneEngine::performAudioEngineStart()
 {
-    takeTimeStamp(false);
     startupFadeFrame = 0;
-    expanderEnvelope = 0.0f;
-    expanderGain = INPUT_EXPANDER_FLOOR;
+    chunkStartupFadeFrame = 0;
+    dcPrevInput = 0.0f;
+    dcPrevOutput = 0.0f;
+    dcFilterInitialized = false;
+    dcChunkPrevInput = 0.0f;
+    dcChunkPrevOutput = 0.0f;
+    dcChunkFilterInitialized = false;
+    lastConvertStartFrame = UINT32_MAX;
+    lastConvertEndFrame = UINT32_MAX;
 
     audioDevice->clearDMABuffer();
     audioDevice->initRingBuffer(ACP_MEM_WINDOW_START, BUFFER_SIZE, PERIOD_SIZE);
@@ -291,6 +300,17 @@ IOReturn AMDMicrophoneEngine::performAudioEngineStart()
         return ret;
 
     IODelay(100);
+
+    AbsoluteTime now = 0;
+    clock_get_uptime(&now);
+    UInt64 startBytes = audioDevice->getRelativeByteCount();
+    UInt64 startFrames = startBytes / FRAME_SIZE;
+    UInt64 startNs = (startFrames * 1000000000ULL) / SAMPLE_RATE;
+    AbsoluteTime startOffsetAbs = 0;
+    nanoseconds_to_absolutetime(startNs, &startOffsetAbs);
+    AbsoluteTime startTime = (now > startOffsetAbs) ? (now - startOffsetAbs) : now;
+
+    takeTimeStamp(false, &startTime);
     audioDevice->enableInterrupt();
 
     return kIOReturnSuccess;

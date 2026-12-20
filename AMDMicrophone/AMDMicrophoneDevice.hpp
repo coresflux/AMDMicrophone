@@ -78,7 +78,7 @@ class AMDMicrophoneDevice : public IOAudioDevice {
     IOVirtualAddress baseAddr;
     IOBufferMemoryDescriptor* dmaDescriptor;
     UInt64 dmaStartByteCount = 0;
-    UInt64 lastPeriodCount = 0;
+    UInt64 lastLoopCount = 0;
     bool dmaPrepared = false;
 
     UInt32 readl(UInt32 reg);

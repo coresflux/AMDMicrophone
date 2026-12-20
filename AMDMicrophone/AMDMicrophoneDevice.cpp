@@ -12,6 +12,7 @@
 
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/clock.h>
 
 #define super IOAudioDevice
 
@@ -85,18 +86,24 @@ void AMDMicrophoneDevice::enableClock()
 
 void AMDMicrophoneDevice::enableInterrupt()
 {
+    writel(ACP_EXT_INTR_STAT_CLEAR_MASK, ACP_EXTERNAL_INTR_STAT);
     writel(0x1, ACP_EXTERNAL_INTR_ENB);
     writel(ACP_PDM_DMA_INTR_MASK, ACP_EXTERNAL_INTR_CNTL);
 }
 
 UInt64 AMDMicrophoneDevice::getByteCount()
 {
-    UInt32 low, high;
+    UInt32 high1 = 0, low = 0, high2 = 0;
 
-    high = readl(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH);
-    low = readl(ACP_WOV_RX_LINEARPOSITIONCNTR_LOW);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        high1 = readl(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH);
+        low = readl(ACP_WOV_RX_LINEARPOSITIONCNTR_LOW);
+        high2 = readl(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH);
+        if (high1 == high2)
+            break;
+    }
 
-    return ((UInt64)high << 32) | low;
+    return ((UInt64)high1 << 32) | low;
 }
 
 UInt64 AMDMicrophoneDevice::getRelativeByteCount()
@@ -189,6 +196,9 @@ IOReturn AMDMicrophoneDevice::startDMA()
 
     writel(0x1, ACP_WOV_PDM_FIFO_FLUSH);
     enableClock();
+
+    UInt64 preStartByteCount = getByteCount();
+
     writel(0x1, ACP_WOV_PDM_ENABLE);
     writel(0x1, ACP_WOV_PDM_DMA_ENABLE);
 
@@ -203,8 +213,9 @@ IOReturn AMDMicrophoneDevice::startDMA()
     if (timeout == ACP_COUNTER)
         return kIOReturnTimeout;
 
-    dmaStartByteCount = getByteCount();
-    lastPeriodCount = 0;
+    UInt64 postStartByteCount = getByteCount();
+    dmaStartByteCount = (postStartByteCount >= preStartByteCount) ? preStartByteCount : 0;
+    lastLoopCount = 0;
     return kIOReturnSuccess;
 }
 
@@ -280,14 +291,44 @@ int AMDMicrophoneDevice::findMSIInterruptTypeIndex()
 void AMDMicrophoneDevice::interruptHandler()
 {
     UInt32 val;
-    UInt64 byteCount;
 
     val = readl(ACP_EXTERNAL_INTR_STAT);
     if (val & BIT(ACP_PDM_DMA_STAT)) {
         writel(BIT(ACP_PDM_DMA_STAT), ACP_EXTERNAL_INTR_STAT);
-        byteCount = getRelativeByteCount();
-        if (byteCount % BUFFER_SIZE == 0)
-            audioEngine->takeTimeStamp();
+
+        if (!audioEngine || audioEngine->getState() != kIOAudioEngineRunning)
+            return;
+
+        AbsoluteTime now = 0;
+        clock_get_uptime(&now);
+        UInt64 byteCount = getRelativeByteCount();
+        UInt64 currentLoop = byteCount / BUFFER_SIZE;
+
+        if (currentLoop > lastLoopCount) {
+            UInt64 overshootBytes = byteCount % BUFFER_SIZE;
+            UInt64 overshootFrames = overshootBytes / FRAME_SIZE;
+            UInt64 overshootNs = (overshootFrames * 1000000000ULL) / SAMPLE_RATE;
+            AbsoluteTime overshootAbs = 0;
+            nanoseconds_to_absolutetime(overshootNs, &overshootAbs);
+
+            AbsoluteTime wrapTime = (now > overshootAbs) ? (now - overshootAbs) : now;
+            UInt64 missedWraps = currentLoop - lastLoopCount;
+
+            if (missedWraps > 1) {
+                UInt64 bufferNs = ((UInt64)NUM_FRAMES * 1000000000ULL) / SAMPLE_RATE;
+                AbsoluteTime bufferAbs = 0;
+                nanoseconds_to_absolutetime(bufferNs, &bufferAbs);
+
+                for (UInt64 i = missedWraps - 1; i > 0; i--) {
+                    AbsoluteTime delta = i * bufferAbs;
+                    AbsoluteTime missedTime = (wrapTime > delta) ? (wrapTime - delta) : wrapTime;
+                    audioEngine->takeTimeStamp(true, &missedTime);
+                }
+            }
+
+            lastLoopCount = currentLoop;
+            audioEngine->takeTimeStamp(true, &wrapTime);
+        }
     }
 }
 
@@ -389,11 +430,20 @@ Done:
 
 void AMDMicrophoneDevice::stop(IOService* provider)
 {
-    irqEventSource->disable();
+    if (irqEventSource) {
+        irqEventSource->disable();
+        if (IOWorkLoop* workLoop = getWorkLoop())
+            workLoop->removeEventSource(irqEventSource);
+        irqEventSource->release();
+        irqEventSource = NULL;
+    }
+
     reset();
 
     writel(0x0, ACP_CLKMUX_SEL);
     writel(0x0, ACP_CONTROL);
+
+    super::stop(provider);
 }
 
 void AMDMicrophoneDevice::free()
